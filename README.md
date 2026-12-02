@@ -1,15 +1,15 @@
-# Mint — descargas
+# Mint — Downloads
 
-Instaladores oficiales de **Mint**, el reproductor de música que reúne tu biblioteca local, Spotify, YouTube Music, Apple Music y SoundCloud en una sola cola.
+Official installers for **Mint**, the music player that brings your local library, Spotify, YouTube Music, Apple Music and SoundCloud together in a single queue.
 
-**[Descargar la última versión →](https://github.com/santiagovill-l/mint-releases/releases/latest)**
+**[Download the latest version →](https://github.com/santiagovill-l/mint-releases/releases/latest)**
 
-| Sistema | Archivo |
+| System | File |
 | --- | --- |
-| Windows 10/11 (x64) | `Mint_<versión>_x64-setup.exe` |
-| macOS (Apple Silicon) | `Mint_<versión>_aarch64.dmg` |
-| Linux (x64) | `Mint_<versión>_amd64.AppImage` o `.deb` |
+| Windows 10/11 (x64) | `Mint_<version>_x64-setup.exe` |
+| macOS (Apple Silicon) | `Mint_<version>_aarch64.dmg` |
+| Linux (x64) | `Mint_<version>_amd64.AppImage` or `.deb` |
 
-Mint se actualiza solo: busca versiones nuevas al abrirse y desde **Ajustes → Cuenta → Actualizaciones**. Cada actualización está firmada y Mint verifica la firma antes de instalarla.
+Mint updates itself: it checks for new versions when it opens and from **Settings → Account → Updates**. Every update is signed, and Mint verifies the signature before installing it.
 
-Este repositorio solo contiene los binarios publicados.
+This repository only contains the published binaries.
