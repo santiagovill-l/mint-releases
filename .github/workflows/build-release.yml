@@ -1,0 +1,270 @@
+name: Build Mint release
+
+# Builds the signed installers for Windows, macOS and Linux and the updater
+# feed (latest.json), and publishes them here, where installed copies of Mint
+# look for updates.
+#
+# It runs in this public repository because GitHub-hosted runners are free
+# for public repositories. The source stays private: each run checks out
+# santiagovill-l/mint-desktop at the release tag with a read-only token, and
+# only the finished installers are published. Build logs are public, so no
+# step prints secrets or source; GitHub masks the secrets below in any case.
+#
+# How a release starts:
+#   - Push a tag v<version> to mint-desktop. Within 15 minutes the scheduled
+#     check sees a tag with no release here and builds it.
+#   - Or at once: gh workflow run build-release.yml -R santiagovill-l/mint-releases -f tag=v<version>
+#     (a manual run also rebuilds a tag whose draft was left by a failed run).
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   MINT_DESKTOP_TOKEN  (required)
+#     Fine-grained token, repository santiagovill-l/mint-desktop only,
+#     permission Contents: Read-only.
+#   TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD  (required)
+#     The updater key. Its public half is plugins.updater.pubkey in
+#     desktop-tauri/tauri.conf.json. Losing it means no more updates.
+#   MINT_WEBSITE_TOKEN  (optional)
+#     Token with Contents: Read and write on santiagovill-l/mint-website, to
+#     tell the site about the release at once instead of at its next sync.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of mint-desktop to build, e.g. v0.2.20
+        required: true
+      prerelease:
+        description: Publish as a prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: santiagovill-l/mint-desktop
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  pick:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+    steps:
+      - name: Pick the tag to build
+        id: pick
+        env:
+          SOURCE_TOKEN: ${{ secrets.MINT_DESKTOP_TOKEN }}
+          REQUESTED: ${{ inputs.tag }}
+        run: |
+          if [ -z "$SOURCE_TOKEN" ]; then
+            echo "::error::MINT_DESKTOP_TOKEN is not set."
+            exit 1
+          fi
+          if [ -n "$REQUESTED" ]; then
+            if ! [[ "$REQUESTED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::'$REQUESTED' is not a version tag like v0.2.20."
+              exit 1
+            fi
+            echo "tag=$REQUESTED" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Scheduled: the newest version tag, unless it already has a release
+          # here (published, or a draft a failed run left; rebuild that by hand).
+          latest=$(git ls-remote --tags --refs "https://x-access-token:${SOURCE_TOKEN}@github.com/${SOURCE_REPO}.git" 'v*' \
+            | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [ -z "$latest" ]; then
+            echo "No version tag in $SOURCE_REPO."
+            exit 0
+          fi
+          if gh release view "$latest" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$latest already has a release here."
+            exit 0
+          fi
+          echo "Building $latest."
+          echo "tag=$latest" >> "$GITHUB_OUTPUT"
+
+  stage:
+    needs: pick
+    if: needs.pick.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: build-${{ needs.pick.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.pick.outputs.tag }}
+          token: ${{ secrets.MINT_DESKTOP_TOKEN }}
+          persist-credentials: false
+      - name: Check the version and the release notes
+        env:
+          TAG: ${{ needs.pick.outputs.tag }}
+        run: |
+          version=$(node -p "require('./desktop-tauri/tauri.conf.json').version")
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::$TAG builds version $version (desktop-tauri/tauri.conf.json). Bump the version before tagging."
+            exit 1
+          fi
+          if [ ! -f "docs/release-notes/$TAG.md" ]; then
+            echo "::error::docs/release-notes/$TAG.md is missing."
+            exit 1
+          fi
+      - name: Open the draft
+        env:
+          TAG: ${{ needs.pick.outputs.tag }}
+        # A draft is invisible to the public and to the updater until it is published.
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "Mint ${TAG#v}" --notes "Building…"
+
+  bundle:
+    name: ${{ matrix.rid }}
+    needs: [pick, stage]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            rid: win-x64
+            bundles: nsis
+          - runner: macos-15
+            rid: osx-arm64
+            bundles: app,dmg
+          # 22.04 keeps the AppImage compatible with older glibc distributions.
+          - runner: ubuntu-22.04
+            rid: linux-x64
+            bundles: appimage,deb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.pick.outputs.tag }}
+          token: ${{ secrets.MINT_DESKTOP_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            desktop-tauri
+            desktop-tauri/setup
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev libayatana-appindicator3-dev libssl-dev patchelf
+      - name: Install the web interface
+        run: |
+          npm install --global pnpm@12.24.0
+          pnpm --dir web install --frozen-lockfile
+      - name: Publish the audio engine
+        run: node electron/scripts/desktop.mjs backend-release --tauri
+      - name: Sign the audio engine ad hoc (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          backend=artifacts/desktop/osx-arm64/backend-tauri
+          find "$backend" -type f \( -name '*.dylib' -o -name 'Mint.Backend' -o -name 'createdump' \) -exec codesign --force --sign - {} \;
+      - name: Drop the optional LTTng tracing provider (Linux)
+        if: runner.os == 'Linux'
+        # .NET loads it only for LTTng tracing; its liblttng-ust dependency
+        # breaks linuxdeploy and is missing on most desktops anyway.
+        run: rm -f artifacts/desktop/linux-x64/backend-tauri/libcoreclrtraceptprovider.so
+      - name: Build and sign the installers
+        working-directory: desktop-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # linuxdeploy runs as an AppImage (no FUSE on runners) and its strip
+          # breaks the .NET binaries in the bundle.
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
+        # No --verbose: these logs are public.
+        run: pnpm dlx @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }}
+      - name: Wrap the Windows installer in Mint Setup
+        if: runner.os == 'Windows'
+        shell: bash
+        # Mint Setup is the branded window people see, for first installs and
+        # for in-app updates alike. It carries the Tauri NSIS installer and runs
+        # it silently, so it takes the NSIS file's name and gets its own
+        # updater signature.
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          version=$(node -p "require('./desktop-tauri/tauri.conf.json').version")
+          nsis=desktop-tauri/target/release/bundle/nsis
+          setup="$nsis/Mint_${version}_x64-setup.exe"
+          mv "$setup" desktop-tauri/target/mint-nsis-payload.exe
+          rm -f "$setup.sig"
+          export MINT_SETUP_PAYLOAD="$(cygpath -w "$PWD/desktop-tauri/target/mint-nsis-payload.exe")"
+          cargo build --release --manifest-path desktop-tauri/setup/Cargo.toml
+          cp desktop-tauri/setup/target/release/mint-setup.exe "$setup"
+          pnpm dlx @tauri-apps/cli@2 signer sign "$setup"
+      - name: Collect the bundle
+        shell: bash
+        run: |
+          mkdir -p out
+          bundle=desktop-tauri/target/release/bundle
+          find "$bundle" -maxdepth 2 -type f \( -name '*-setup.exe' -o -name '*-setup.exe.sig' \
+            -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \
+            -o -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*.deb' \) -exec cp {} out/ \;
+          # The macOS updater archive is named after the app; give it the version and architecture.
+          version=$(node -p "require('./desktop-tauri/tauri.conf.json').version")
+          for file in out/Mint.app.tar.gz out/Mint.app.tar.gz.sig; do
+            [ -f "$file" ] && mv "$file" "${file/Mint.app/Mint_${version}_aarch64.app}"
+          done
+          ls -la out
+      - name: Upload to the draft
+        shell: bash
+        run: gh release upload "${{ needs.pick.outputs.tag }}" out/* --clobber -R "$GITHUB_REPOSITORY"
+
+  publish:
+    needs: [pick, bundle]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.pick.outputs.tag }}
+          token: ${{ secrets.MINT_DESKTOP_TOKEN }}
+          persist-credentials: false
+      - name: Download the bundles
+        run: gh release download "${{ needs.pick.outputs.tag }}" -R "$GITHUB_REPOSITORY" -D release --clobber
+      - name: Write the updater feed
+        run: |
+          version=$(node -p "require('./desktop-tauri/tauri.conf.json').version")
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          rm -f release/latest.json
+          node tools/tauri-latest-json.mjs release "$version" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version" docs/release-notes/v$version.md
+          gh release upload "v$version" release/latest.json --clobber -R "$GITHUB_REPOSITORY"
+      - name: Publish
+        env:
+          PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
+        run: |
+          gh release edit "v$VERSION" -R "$GITHUB_REPOSITORY" \
+            --title "Mint $VERSION" --notes-file "docs/release-notes/v$VERSION.md" \
+            --prerelease="$PRERELEASE" --latest="$([ "$PRERELEASE" = true ] && echo false || echo true)" \
+            --draft=false
+      - name: Tell the website
+        env:
+          GH_TOKEN: ${{ secrets.MINT_WEBSITE_TOKEN }}
+        # Without the token the site still picks the release up at its next
+        # scheduled sync.
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "MINT_WEBSITE_TOKEN is not set; the site syncs on its own schedule."
+            exit 0
+          fi
+          gh api repos/santiagovill-l/mint-website/dispatches -f event_type=mint-release ||
+            echo "::warning::Could not trigger the website sync."
