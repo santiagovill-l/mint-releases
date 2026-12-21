@@ -1,8 +1,14 @@
 name: Build Mint release
 
-# Builds the signed installers for Windows, macOS and Linux and the updater
-# feed (latest.json), and publishes them here, where installed copies of Mint
-# look for updates.
+# Builds the signed installers and the updater feeds of a Mint release and
+# publishes them here, where installed copies of Mint look for updates.
+#
+# Windows, macOS and Linux ship separately, each with its own version, tag,
+# release and feed:
+#   windows-v<version>  macos-v<version>  linux-v<version>
+# A plain v<version> tag still builds all three at once (combined release).
+# The newest feed of each platform, latest-<platform>.json, lives in the
+# permanent `updates` release; Mint reads it from there.
 #
 # It runs in this public repository because GitHub-hosted runners are free
 # for public repositories. The source stays private: each run checks out
@@ -11,9 +17,9 @@ name: Build Mint release
 # step prints secrets or source; GitHub masks the secrets below in any case.
 #
 # How a release starts:
-#   - Push a tag v<version> to mint-desktop. Within 15 minutes the scheduled
-#     check sees a tag with no release here and builds it.
-#   - Or at once: gh workflow run build-release.yml -R santiagovill-l/mint-releases -f tag=v<version>
+#   - Push a tag to mint-desktop. Within 15 minutes the scheduled check sees
+#     a tag with no release here and builds it (one tag per run).
+#   - Or at once: gh workflow run build-release.yml -R santiagovill-l/mint-releases -f tag=windows-v<version>
 #     (a manual run also rebuilds a tag whose draft was left by a failed run).
 #
 # Secrets (Settings → Secrets and variables → Actions):
@@ -33,10 +39,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag of mint-desktop to build, e.g. v0.2.20
+        description: Tag of mint-desktop to build, e.g. windows-v0.2.31, macos-v0.2.31, linux-v0.2.31 or v0.2.31 (all three)
         required: true
       prerelease:
-        description: Publish as a prerelease
+        description: Publish as a prerelease (the updater feed is left as it is)
         type: boolean
         default: false
 
@@ -46,6 +52,7 @@ permissions:
 env:
   SOURCE_REPO: santiagovill-l/mint-desktop
   GH_TOKEN: ${{ github.token }}
+  TAG_PATTERN: '^((windows|macos|linux)-)?v[0-9]+\.[0-9]+\.[0-9]+$'
 
 jobs:
   pick:
@@ -64,27 +71,31 @@ jobs:
             exit 1
           fi
           if [ -n "$REQUESTED" ]; then
-            if ! [[ "$REQUESTED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::'$REQUESTED' is not a version tag like v0.2.20."
+            if ! [[ "$REQUESTED" =~ $TAG_PATTERN ]]; then
+              echo "::error::'$REQUESTED' is not a release tag like windows-v0.2.31 or v0.2.31."
               exit 1
             fi
             echo "tag=$REQUESTED" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Scheduled: the newest version tag, unless it already has a release
-          # here (published, or a draft a failed run left; rebuild that by hand).
-          latest=$(git ls-remote --tags --refs "https://x-access-token:${SOURCE_TOKEN}@github.com/${SOURCE_REPO}.git" 'v*' \
-            | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
-          if [ -z "$latest" ]; then
-            echo "No version tag in $SOURCE_REPO."
+          # Scheduled: the newest tag of each platform (and of the combined
+          # releases), unless it already has a release here (published, or a
+          # draft a failed run left; rebuild that by hand). One per run.
+          tags=$(git ls-remote --tags --refs "https://x-access-token:${SOURCE_TOKEN}@github.com/${SOURCE_REPO}.git" \
+            | sed 's#.*refs/tags/##' | grep -E "$TAG_PATTERN" || true)
+          for prefix in '' windows- macos- linux-; do
+            latest=$(printf '%s\n' "$tags" | grep -E "^${prefix}v[0-9]" | sed "s#^${prefix}##" | sort -V | tail -n 1)
+            [ -z "$latest" ] && continue
+            tag="${prefix}${latest}"
+            if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "$tag already has a release here."
+              continue
+            fi
+            echo "Building $tag."
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
             exit 0
-          fi
-          if gh release view "$latest" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "$latest already has a release here."
-            exit 0
-          fi
-          echo "Building $latest."
-          echo "tag=$latest" >> "$GITHUB_OUTPUT"
+          done
+          echo "Nothing new to build."
 
   stage:
     needs: pick
@@ -92,6 +103,13 @@ jobs:
     runs-on: ubuntu-24.04
     concurrency:
       group: build-${{ needs.pick.outputs.tag }}
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      platforms: ${{ steps.plan.outputs.platforms }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      notes: ${{ steps.plan.outputs.notes }}
+      title: ${{ steps.plan.outputs.title }}
+      legacy: ${{ steps.plan.outputs.legacy }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -99,26 +117,22 @@ jobs:
           ref: ${{ needs.pick.outputs.tag }}
           token: ${{ secrets.MINT_DESKTOP_TOKEN }}
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: Check the version and the release notes
-        env:
-          TAG: ${{ needs.pick.outputs.tag }}
-        run: |
-          version=$(node -p "require('./desktop-tauri/tauri.conf.json').version")
-          if [ "v$version" != "$TAG" ]; then
-            echo "::error::$TAG builds version $version (desktop-tauri/tauri.conf.json). Bump the version before tagging."
-            exit 1
-          fi
-          if [ ! -f "docs/release-notes/$TAG.md" ]; then
-            echo "::error::docs/release-notes/$TAG.md is missing."
-            exit 1
-          fi
+        id: plan
+        # Fails unless desktop-tauri/tauri.<platform>.conf.json has the tag's
+        # version and the release notes exist.
+        run: node tools/release-plan.mjs "${{ needs.pick.outputs.tag }}"
       - name: Open the draft
         env:
           TAG: ${{ needs.pick.outputs.tag }}
+          TITLE: ${{ steps.plan.outputs.title }}
         # A draft is invisible to the public and to the updater until it is published.
         run: |
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "Mint ${TAG#v}" --notes "Building…"
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "$TITLE" --notes "Building…"
 
   bundle:
     name: ${{ matrix.rid }}
@@ -127,18 +141,9 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: windows-2025
-            rid: win-x64
-            bundles: nsis
-          - runner: macos-15
-            rid: osx-arm64
-            bundles: app,dmg
-          # 22.04 keeps the AppImage compatible with older glibc distributions.
-          - runner: ubuntu-22.04
-            rid: linux-x64
-            bundles: appimage,deb
+      matrix: ${{ fromJSON(needs.stage.outputs.matrix) }}
+    env:
+      VERSION: ${{ needs.stage.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -201,12 +206,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          version=$(node -p "require('./desktop-tauri/tauri.conf.json').version")
           nsis=desktop-tauri/target/release/bundle/nsis
-          setup="$nsis/Mint_${version}_x64-setup.exe"
+          setup="$nsis/Mint_${VERSION}_x64-setup.exe"
           mv "$setup" desktop-tauri/target/mint-nsis-payload.exe
           rm -f "$setup.sig"
           export MINT_SETUP_PAYLOAD="$(cygpath -w "$PWD/desktop-tauri/target/mint-nsis-payload.exe")"
+          export MINT_SETUP_VERSION="$VERSION"
           cargo build --release --manifest-path desktop-tauri/setup/Cargo.toml
           cp desktop-tauri/setup/target/release/mint-setup.exe "$setup"
           pnpm dlx @tauri-apps/cli@2 signer sign "$setup"
@@ -219,9 +224,8 @@ jobs:
             -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \
             -o -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*.deb' \) -exec cp {} out/ \;
           # The macOS updater archive is named after the app; give it the version and architecture.
-          version=$(node -p "require('./desktop-tauri/tauri.conf.json').version")
           for file in out/Mint.app.tar.gz out/Mint.app.tar.gz.sig; do
-            [ -f "$file" ] && mv "$file" "${file/Mint.app/Mint_${version}_aarch64.app}"
+            [ -f "$file" ] && mv "$file" "${file/Mint.app/Mint_${VERSION}_aarch64.app}"
           done
           ls -la out
       - name: Upload to the draft
@@ -229,8 +233,16 @@ jobs:
         run: gh release upload "${{ needs.pick.outputs.tag }}" out/* --clobber -R "$GITHUB_REPOSITORY"
 
   publish:
-    needs: [pick, bundle]
+    needs: [pick, stage, bundle]
     runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.pick.outputs.tag }}
+      VERSION: ${{ needs.stage.outputs.version }}
+      PLATFORMS: ${{ needs.stage.outputs.platforms }}
+      NOTES: ${{ needs.stage.outputs.notes }}
+      TITLE: ${{ needs.stage.outputs.title }}
+      LEGACY: ${{ needs.stage.outputs.legacy }}
+      PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -238,24 +250,38 @@ jobs:
           ref: ${{ needs.pick.outputs.tag }}
           token: ${{ secrets.MINT_DESKTOP_TOKEN }}
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: Download the bundles
-        run: gh release download "${{ needs.pick.outputs.tag }}" -R "$GITHUB_REPOSITORY" -D release --clobber
-      - name: Write the updater feed
+        run: gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D release --clobber
+      - name: Write the updater feeds
         run: |
-          version=$(node -p "require('./desktop-tauri/tauri.conf.json').version")
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          rm -f release/latest.json
-          node tools/tauri-latest-json.mjs release "$version" \
-            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version" docs/release-notes/v$version.md
-          gh release upload "v$version" release/latest.json --clobber -R "$GITHUB_REPOSITORY"
+          rm -f release/latest*.json
+          node tools/tauri-latest-json.mjs release "$VERSION" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" "$NOTES" "$PLATFORMS"
+          gh release upload "$TAG" release/latest*.json --clobber -R "$GITHUB_REPOSITORY"
       - name: Publish
-        env:
-          PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
+        # Only a combined release becomes GitHub's "Latest": older copies of
+        # Mint still read releases/latest/download/latest.json, which must
+        # always list all three platforms at one version.
         run: |
-          gh release edit "v$VERSION" -R "$GITHUB_REPOSITORY" \
-            --title "Mint $VERSION" --notes-file "docs/release-notes/v$VERSION.md" \
-            --prerelease="$PRERELEASE" --latest="$([ "$PRERELEASE" = true ] && echo false || echo true)" \
-            --draft=false
+          latest=false
+          [ "$LEGACY" = true ] && [ "$PRERELEASE" = false ] && latest=true
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" \
+            --title "$TITLE" --notes-file "$NOTES" \
+            --prerelease="$PRERELEASE" --latest="$latest" --draft=false
+      - name: Point the updater at this release
+        if: env.PRERELEASE == 'false'
+        run: |
+          gh release view updates -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create updates -R "$GITHUB_REPOSITORY" --latest=false \
+              --title "Mint updater feeds" \
+              --notes "The newest updater feed of each platform (latest-windows.json, latest-macos.json, latest-linux.json). Mint reads them from here; the installers are in each version's release." ||
+            gh release view updates -R "$GITHUB_REPOSITORY" >/dev/null
+          for platform in $PLATFORMS; do
+            gh release upload updates "release/latest-$platform.json" --clobber -R "$GITHUB_REPOSITORY"
+          done
       - name: Tell the website
         env:
           GH_TOKEN: ${{ secrets.MINT_WEBSITE_TOKEN }}
@@ -266,5 +292,6 @@ jobs:
             echo "MINT_WEBSITE_TOKEN is not set; the site syncs on its own schedule."
             exit 0
           fi
-          gh api repos/santiagovill-l/mint-website/dispatches -f event_type=mint-release ||
+          gh api repos/santiagovill-l/mint-website/dispatches -f event_type=mint-release \
+            -f "client_payload[tag]=$TAG" -f "client_payload[platforms]=$PLATFORMS" ||
             echo "::warning::Could not trigger the website sync."
